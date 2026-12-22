@@ -14,7 +14,8 @@ struct Prisma : juce::AudioProcessor
     juce::Reverb reverb;
     int w = 0, e = 0, hold = 0;
     double sr = 44100, freeQ = 0;
-    float gain[L] = {}, held[2] = {}, ic1[2] = {}, ic2[2] = {};
+    double bp[L] = {}, total[L] = {};
+    float gateSm = 1, gain[L] = {}, held[2] = {}, ic1[2] = {}, ic2[2] = {};
 
     Prisma() : AudioProcessor(BusesProperties()
         .withInput("In", juce::AudioChannelSet::stereo()).withOutput("Out", juce::AudioChannelSet::stereo()))
@@ -23,7 +24,7 @@ struct Prisma : juce::AudioProcessor
     void prepareToPlay(double rate, int) override
     {
         sr = rate;
-        ring.setSize(2, (int)(sr * 8)); ring.clear();
+        ring.setSize(2, (int)(sr * 30)); ring.clear();
         echo.setSize(2, (int)(sr * 4)); echo.clear();
         reverb.setSampleRate(sr); reverb.reset();
         w = e = hold = 0;
@@ -50,7 +51,7 @@ struct Prisma : juce::AudioProcessor
                 if (p->getIsPlaying() && p->getPpqPosition()) q = *p->getPpqPosition();
             }
         const double len = sr * 60.0 / bpm / 4.0, inc = bpm / 60.0 / sr;
-        const float fade = (float)(1.0 - std::exp(-1.0 / (0.002 * sr)));
+        const float fade = (float)(1.0 - std::exp(-1.0 / (0.005 * sr)));
         float peak = 0;
 
         for (int i = 0; i < buf.getNumSamples(); ++i, q += inc)
@@ -62,25 +63,47 @@ struct Prisma : juce::AudioProcessor
             for (int l = 0; l < L; ++l)
             {
                 a[l] = amt[l];
-                gain[l] += fade * ((float)((grid[l] >> s) & 1u) - gain[l]);
+                const juce::uint32 m = grid[l];
+                const bool on = (m >> s) & 1u;
+                if (on)   // passos vizinhos formam um único bloco longo
+                {
+                    int before = 0, after = 0;
+                    if (m == 0xffffffffu) { before = s; after = S - 1 - s; }
+                    else
+                    {
+                        while (before < S - 1 && ((m >> ((s - before - 1 + S) % S)) & 1u)) ++before;
+                        while (after < S - 1 && ((m >> ((s + after + 1) % S)) & 1u)) ++after;
+                    }
+                    bp[l] = (before + frac) * len;
+                    total[l] = (before + after + 1) * len;
+                }
+                else bp[l] += 1.0;   // segue suave durante o fade de saída
+                gain[l] += fade * ((on ? 1.0f : 0.0f) - gain[l]);
             }
             for (int c = 0; c < 2; ++c) { in[c] = y[c] = buf.getSample(c, i); ring.setSample(c, w, in[c]); }
             auto blend = [&](int l, int c, float fx) { y[c] += gain[l] * (fx - y[c]); };
 
-            double slice = len / (double)(1 << (1 + (int)(a[0] * 3.0f)));
+            const double sizes[4] = { 2.0, 1.0, 0.5, 0.25 };
+            const double slice = len * sizes[juce::jlimit(0, 3, (int)(a[0] * 4.0f))];
+            const double x = std::fmod(bp[0], slice);
+            const float edge = (float)juce::jlimit(0.0, 1.0, juce::jmin(x, slice - x) / (0.004 * sr));
+            const double tp = juce::jmin(bp[2], total[2]);
+            const float tprog = total[2] > 0 ? (float)(tp / total[2]) : 0.0f;
+            const double sweep = total[5] > 0 ? juce::jmin(1.0, bp[5] / total[5]) : 0.0;
+            gateSm += fade * ((std::fmod(frac * (2 + (int)(a[3] * 6)), 1.0) < 0.5 ? 1.0f : 0.0f) - gateSm);
             bool newHold = (hold++ % (1 + (int)(a[4] * 30))) == 0;
-            float fc = (float)juce::jmin(sr * 0.45, 9000.0 * std::pow(0.02 + 0.3 * (1 - a[5]), frac));
+            float fc = (float)juce::jmin(sr * 0.45, 9000.0 * std::pow(0.02 + 0.3 * (1 - a[5]), sweep));
             float g = std::tan(juce::MathConstants<float>::pi * fc / (float)sr);
-            float a1 = 1.0f / (1.0f + g * (g + 0.4f));
+            float a1 = 1.0f / (1.0f + g * (g + 0.9f));
             int en = echo.getNumSamples();
             int er = (e - juce::jmin(en - 1, (int)(len * 3)) + en) % en;
 
             for (int c = 0; c < 2; ++c)
             {
-                blend(0, c, tap(c, pos - std::fmod(pos, slice)));
-                blend(1, c, tap(c, 2.0 * pos));
-                blend(2, c, tap(c, a[2] * pos * pos / (2.0 * len)) * (float)(1.0 - a[2] * frac));
-                blend(3, c, std::fmod(frac * (2 + (int)(a[3] * 6)), 1.0) < 0.5 ? y[c] : 0.0f);
+                blend(0, c, tap(c, bp[0] - x) * edge);
+                blend(1, c, tap(c, 2.0 * bp[1]));
+                blend(2, c, tap(c, a[2] * tp * tp / (2.0 * juce::jmax(1.0, total[2]))) * (1.0f - a[2] * tprog));
+                blend(3, c, y[c] * gateSm);
                 if (newHold) held[c] = y[c];
                 float levels = std::pow(2.0f, 12.0f - 9.0f * a[4]);
                 blend(4, c, std::round(held[c] * levels) / levels);
@@ -192,13 +215,22 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
             g.fillRoundedRectangle(20, yy + 38, 112, 8, 4);
             g.setColour(col(l));
             g.fillRoundedRectangle(20, yy + 38, 112 * p.amt[l], 8, 4);
+            const juce::uint32 m = p.grid[l];
             for (int s = 0; s < S; ++s)
             {
-                juce::Rectangle<float> r(146 + s * 26.0f, yy, 23, 52);
-                bool on = (p.grid[l] >> s) & 1u;
-                if (on && s == now) { g.setColour(col(l).withAlpha(0.35f)); g.fillRoundedRectangle(r.expanded(5), 9); }
-                g.setColour(on ? col(l) : juce::Colours::white.withAlpha((s / 4) % 2 ? 0.05f : 0.09f));
-                g.fillRoundedRectangle(r, 5);
+                g.setColour(juce::Colours::white.withAlpha((s / 4) % 2 ? 0.05f : 0.09f));
+                g.fillRoundedRectangle(146 + s * 26.0f, yy, 23, 52, 5);
+            }
+            for (int s = 0; s < S; ++s)
+            {
+                if (! ((m >> s) & 1u)) continue;
+                int end = s;
+                while (end + 1 < S && ((m >> (end + 1)) & 1u)) ++end;
+                juce::Rectangle<float> r(146 + s * 26.0f, yy, (end - s) * 26.0f + 23, 52);
+                if (now >= s && now <= end) { g.setColour(col(l).withAlpha(0.35f)); g.fillRoundedRectangle(r.expanded(4), 10); }
+                g.setColour(col(l));
+                g.fillRoundedRectangle(r, 8);
+                s = end;
             }
         }
         g.setColour(juce::Colours::white.withAlpha(0.8f));
